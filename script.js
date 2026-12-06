@@ -382,6 +382,11 @@ const navLinks = document.querySelectorAll('.index-list a');
 
 function showPage(name) {
     const target = PAGES.includes(name) ? name : 'index';
+    const prev = document.body.dataset.view;
+
+    // Page -> page: the incoming page waits for the outgoing one to fade.
+    document.getElementById('pages').classList.toggle(
+        'swapping', prev !== 'index' && target !== 'index' && prev !== target);
 
     Object.entries(pageEls).forEach(([key, el]) => {
         el.classList.toggle('active', key === target);

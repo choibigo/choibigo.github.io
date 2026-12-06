@@ -83,7 +83,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: non
     position: absolute;
     inset: 0;
     opacity: 0;
-    transition: opacity 0.55s ease;
+    transition: opacity 0.9s ease;
     background: linear-gradient(102deg,
         rgba(4, 5, 10, 0.90) 0%,
         rgba(4, 5, 10, 0.82) 38%,
@@ -265,8 +265,9 @@ body:not([data-view="index"]) .close-btn {
     pointer-events: none;
 }
 
-/* Outgoing pages vanish instantly; only the incoming one animates.
-   A crossfade would let two pages' text overlap in the same column. */
+/* Pages light up and dim in place — no movement, only brightness.
+   Leaving: the page darkens and fades out (transition below); visibility
+   waits for the fade to finish before hiding it. */
 .page {
     position: absolute;
     inset: 0;
@@ -274,19 +275,29 @@ body:not([data-view="index"]) .close-btn {
     padding-left: clamp(90px, 14vw, 300px);
     padding-top: 2.6em;
     opacity: 0;
+    filter: brightness(0.3);
     visibility: hidden;
     pointer-events: none;
+    transition: opacity 0.7s ease, filter 0.7s ease, visibility 0s linear 0.7s;
 }
 .page.active {
     opacity: 1;
+    filter: none;
     visibility: visible;
     pointer-events: auto;
-    animation: pageIn 0.6s cubic-bezier(0.2, 1, 0.2, 1);
+    transition: none;
+    animation: pageIn 0.6s ease-in-out backwards;
 }
+/* Entering: rises out of the dark, swells a little past normal brightness,
+   then settles. */
 @keyframes pageIn {
-    from { opacity: 0; transform: translateY(12px); }
-    to   { opacity: 1; transform: none; }
+    0%   { opacity: 0; filter: brightness(0.3); }
+    50%  { opacity: 1; filter: brightness(1.35); }
+    100% { opacity: 1; filter: brightness(1); }
 }
+/* Switching straight from one page to another: let the old one finish
+   fading before the new one appears, so their text never overlaps. */
+.pages.swapping .page.active { animation-delay: 0.5s; }
 
 /* The only scrollable thing on the site — and only when a page overflows. */
 .page-scroll {
