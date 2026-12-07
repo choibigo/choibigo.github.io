@@ -605,6 +605,7 @@ document.querySelectorAll('.pub-item').forEach(el => {
             ity = iy = my;
         }
         hoverImg.src = src;
+        hoverImg.classList.toggle('small', el.dataset.imgSize === 'small');
         hoverImg.classList.add('show');
     });
     el.addEventListener('mousemove', () => { itx = mx; ity = my; });

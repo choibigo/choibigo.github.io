@@ -388,6 +388,8 @@ body:not([data-view="index"]) .close-btn {
     transition: opacity 0.35s ease, transform 0.7s cubic-bezier(0.2, 1, 0.2, 1);
     box-shadow: 0 30px 70px rgba(0, 0, 0, 0.6);
 }
+/* Entries with data-img-size="small" show the preview at 3/4 width. */
+#hover-img.small { width: clamp(225px, 22.5vw, 465px); }
 #hover-img.show {
     opacity: 0.9;
     transform: translate(40px, -50%) scale(1);
