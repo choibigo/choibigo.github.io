@@ -295,9 +295,24 @@ body:not([data-view="index"]) .close-btn {
     50%  { opacity: 1; filter: brightness(1.35); }
     100% { opacity: 1; filter: brightness(1); }
 }
-/* Switching straight from one page to another: let the old one finish
-   fading before the new one appears, so their text never overlaps. */
-.pages.swapping .page.active { animation-delay: 0.5s; }
+/* Switching straight from one page to another (only this case — opening from
+   and closing to the index keep the rules above untouched).
+   The old page dims out with an ease-out curve, so it is nearly gone early;
+   the new one starts just as it fades and rises with a softer glow than
+   pageIn, so the swap reads as one continuous motion rather than a cut. */
+.pages.swapping .page:not(.active) {
+    transition: opacity 0.4s cubic-bezier(0.2, 0.6, 0.3, 1),
+                filter 0.4s cubic-bezier(0.2, 0.6, 0.3, 1),
+                visibility 0s linear 0.4s;
+}
+.pages.swapping .page.active {
+    animation: pageSwapIn 0.65s cubic-bezier(0.25, 0.1, 0.25, 1) 0.3s backwards;
+}
+@keyframes pageSwapIn {
+    0%   { opacity: 0; filter: brightness(0.45); }
+    60%  { opacity: 1; filter: brightness(1.15); }
+    100% { opacity: 1; filter: brightness(1); }
+}
 
 /* The only scrollable thing on the site — and only when a page overflows. */
 .page-scroll {
