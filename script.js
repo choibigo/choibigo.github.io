@@ -345,7 +345,67 @@ window.addEventListener('mousemove', (e) => {
     pointer.tx = s.x;
     pointer.ty = s.y;
     if (fluid) fluid.setPointer(mx, my);
+
+    // A release that happened where no mouseup could reach us (outside the
+    // window, over a native dialog) shows up here as the button being gone.
+    if (parting && !(e.buttons & 1)) stopParting();
 });
+
+/* Holding the left button on the bare backdrop parts the water (fluid only;
+   the fallback backdrops have no water to part).
+
+   Anything interactive keeps its press: the logo still drips ink, the nav
+   still opens panels, the music control still toggles. */
+let parting = false;
+
+/* Which kind of pointer made the press now arriving as a mousedown. A touch
+   also fires a synthetic mousedown — after a long press, long after the
+   finger went down — and touch keeps its old behaviour. pointerdown always
+   comes first and names its source; the timestamp covers browsers without
+   pointer events, and is refreshed when the finger lifts for the same
+   long-press reason. */
+let pressKind = 'mouse';
+let lastTouch = -1e9;
+const sawTouch = () => { lastTouch = performance.now(); };
+
+window.addEventListener('pointerdown', (e) => { pressKind = e.pointerType || 'mouse'; }, true);
+['touchstart', 'touchend', 'touchcancel'].forEach(ev =>
+    window.addEventListener(ev, sawTouch, { passive: true, capture: true }));
+
+function stopParting() {
+    if (!parting) return;
+    parting = false;
+    document.body.classList.remove('parting');
+    if (fluid) fluid.setParting(false);
+}
+
+window.addEventListener('mousedown', (e) => {
+    // ctrl+click is the context menu on macOS, not a left press.
+    if (!fluid || e.button !== 0 || e.ctrlKey) return;
+    if (document.body.dataset.view !== 'index') return;
+    if (pressKind !== 'mouse' || performance.now() - lastTouch < 1000) return;
+    if (e.target.closest('.hover-target, a, button, input, textarea, select, label, .music-ctrl')) return;
+
+    // The fluid refuses while the intro is still filling the canvas.
+    if (!fluid.setParting(true, e.clientX, e.clientY)) return;
+    parting = true;
+
+    /* Dragging across the nav must not select its text. The press itself is
+       left alone (no preventDefault), so focus still moves the way a click
+       on empty page normally moves it; selection is refused below and by
+       the body.parting rule in the stylesheet instead. */
+    document.body.classList.add('parting');
+});
+
+// Every way the button can stop being ours, so it cannot stick down. A
+// native context menu swallows the mouseup that would have ended it.
+window.addEventListener('mouseup', (e) => { if (e.button === 0) stopParting(); });
+window.addEventListener('blur', stopParting);
+window.addEventListener('contextmenu', stopParting, true);
+document.documentElement.addEventListener('mouseleave', stopParting);
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopParting(); });
+['selectstart', 'dragstart'].forEach(ev =>
+    window.addEventListener(ev, (e) => { if (parting) e.preventDefault(); }));
 
 // Touch drags stir the fluid too.
 window.addEventListener('touchmove', (e) => {
@@ -397,6 +457,9 @@ function showPage(name) {
     document.body.dataset.view = target;
 
     // With a panel open the pointer belongs to the content, not the water.
+    // A panel opened from the keyboard mid-drag ends the parting as well, or
+    // the held button would keep the page unselectable under it.
+    if (target !== 'index') stopParting();
     if (fluid) fluid.setAccepting(target === 'index');
 
     // Reset the panel's internal scroll so each page opens at the top.

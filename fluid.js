@@ -45,7 +45,67 @@ window.initFluidBackdrop = function (canvas, onReady) {
            now that painted ground is masked out — the glare came from
            overlapping repaints, not from the number of drops. */
         DROP_COUNT: 6,
-        INK_RADIUS: 0.085         // logo-click drop; randomised 0.5x .. 1.5x
+        INK_RADIUS: 0.085,        // logo-click drop; randomised 0.5x .. 1.5x
+
+        /* ---- parting the water (left button held) ----
+           The mask is a height, not an on/off flag. The hand stamps a cone
+           (peak on its path, zero at PART_RADIUS) and the surface is cut open
+           wherever the cone stands above PART_LEVEL, so as the mask sinks the
+           shore walks in from both sides and the opening behind the hand
+           tapers to a point instead of fading as one piece.
+
+           How high the cone gets is what makes it behave like a hand:
+           passing through only reaches PART_SWIPE (a narrow slit that closes
+           in about a second), while lingering keeps adding PART_GAIN per
+           second up to 1 (a wide round hole that takes a few seconds).
+
+           All of it advances in fixed steps of PART_STEP, however often the
+           display refreshes, so the per-step figures below mean the same
+           thing at 30, 60 and 144 Hz. */
+        PART_RES: 256,            // mask resolution on the short side
+        PART_STEP: 1 / 60,        // seconds per mask step
+        PART_RADIUS: 0.074,       // cone half-width, in viewport heights
+        PART_LEVEL: 0.30,         // height above which the surface is cut open
+        PART_SWIPE: 0.56,         // height a moving hand stamps outright
+        PART_GAIN: 1.5,           // height per second added under a resting hand
+        /* A press eases in: full PART_SWIPE only after this many seconds or
+           this much travel (in cone radii), whichever comes first. Time alone
+           would leave a quick flick barely open; travel alone would let the
+           tremor in a plain click punch a hole. */
+        PART_RAMP: 0.22,
+        PART_RAMP_TRAVEL: 0.6,
+        PART_TAP: 0.24,           // height the press itself lands with: below
+                                  // PART_LEVEL, so a dent and a ripple, no hole
+        /* Sinking, per second: DECAY + DECAY_K * height. The proportional
+           part makes a deep hole start closing briskly and a shallow trace
+           linger less. With these: a swipe's slit closes in ~0.9 s, a fully
+           opened hole in ~2.2 s, and the last dent is gone ~1.5 s after. */
+        PART_DECAY: 0.123,
+        PART_DECAY_K: 0.192,
+        PART_BLUR: 0.10,          // per-step diffusion: rounds the shore and
+                                  // closes small holes sooner
+        PART_DRIFT: 0.35,         // share of the current the opening rides on:
+                                  // enough to bend the banks, not to carry a
+                                  // hole away from the hand that holds it
+        PART_PUSH: 0.55,          // sideways shove, as a share of SPLAT_FORCE
+        /* The water's return once the hand has left: acceleration up the
+           mask's slope, but never past INFLOW_MAX. Uncapped, it kept feeding
+           the velocity field for as long as a gap existed. */
+        PART_INFLOW: 60,
+        PART_INFLOW_MAX: 5,
+        PART_SHIFT: 0.020,        // how far paint is squeezed aside at the
+                                  // shore, in viewport heights
+        /* Displaced water: whatever height the hand adds to the mask is fed
+           into a small wave equation as a swell, which leaves the stroke as
+           a bow wave and a few ripples. */
+        PART_WAVE: 0.80,          // swell per unit of mask raised
+        PART_WAVE_C2: 0.20,       // (speed in texels/step)^2; must stay < 0.5
+        PART_WAVE_DAMP: 0.972,    // per step
+        PART_WAVE_SMOOTH: 0.06,   // per-step smoothing of the swell: removes
+                                  // the grid-scale chatter that showed up as
+                                  // dashed streaks in the ripples
+        PART_SLOSH: 0.012         // bump raised where the closing shore passes;
+                                  // two of them meeting is the seam
     };
 
     /* ---------- program helper ---------- */
@@ -234,6 +294,122 @@ window.initFluidBackdrop = function (canvas, onReady) {
         vec2 c = u_point;  c.x *= u_aspect;
         float g = exp(-dot(p - c, p - c) / max(u_radius, 1e-6));
         o = vec4(texture(u_target, vUv).xy * (1.0 - u_amount * g), 0.0, 1.0);
+    }`;
+
+    /* ---- parting ----------------------------------------------------------
+       One pass keeps the whole state, in one texture:
+           r  the opening's height   g  swell height   b  swell velocity
+       Folding transport, sinking, the hand's stamp and the wave step
+       together means a drag costs no more than a refill does. */
+    const PART = HEAD + `
+    uniform sampler2D u_mask, u_velocity;
+    uniform vec2  u_velTexel, u_point, u_prev;
+    uniform float u_dt, u_blur, u_decay, u_decayK, u_level;
+    uniform float u_stamp, u_amp, u_age, u_gain, u_aspect, u_radius;
+    uniform float u_wave, u_c2, u_damp, u_smooth, u_slosh;
+    void main() {
+        vec3 c = texture(u_mask, vUv).xyz;
+        vec2 L = texture(u_mask, vL).xy;
+        vec2 R = texture(u_mask, vR).xy;
+        vec2 T = texture(u_mask, vT).xy;
+        vec2 B = texture(u_mask, vB).xy;
+
+        /* The opening rides the current like the paint does. That is what
+           shapes the banks: where the water is moving, the shore is dragged
+           and bent with it instead of staying an offset of the stroke. */
+        vec2  vel = texture(u_velocity, vUv).xy;
+        float m = texture(u_mask, vUv - u_dt * vel * u_velTexel).x;
+        m = mix(m, 0.25 * (L.x + R.x + T.x + B.x), u_blur);
+        // Clamped at zero so an idle mask is exactly empty and its passes
+        // can be skipped.
+        m = max(m - u_decay - u_decayK * m, 0.0);
+
+        float raised = 0.0;
+        if (u_stamp > 0.5) {
+            vec2 p = vUv;      p.x *= u_aspect;
+            vec2 a = u_prev;   a.x *= u_aspect;
+            vec2 b = u_point;  b.x *= u_aspect;
+            vec2 pa = p - a, ba = b - a;
+            float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
+            float cone = max(1.0 - length(pa - ba * h) / u_radius, 0.0);
+
+            /* The far end of the segment was passed a frame ago, so stamp it
+               already sunk by a frame's worth. Without this every segment
+               lands at one height and the taper behind a fast or low-fps
+               drag comes out as a staircase, one step per frame. */
+            float amp = max(u_amp - u_age * (1.0 - h), 0.0);
+
+            // max for the pass-through part: re-crossing an open gap must not
+            // deepen it. Only time spent under the hand accumulates.
+            float s = min(max(m, amp * cone) + u_gain * cone, 1.0);
+            raised = max(s - m, 0.0);
+            m = max(m, s);
+        }
+
+        /* Swell: a damped wave equation, fed by the water the hand has just
+           pushed out of the way, plus a small bump wherever the returning
+           shore passes — the two banks' bumps arrive at the centre line
+           together, which is the slosh when the gap shuts. */
+        float w  = c.y;
+        float around = L.y + R.y + T.y + B.y;
+        float wv = (c.z + u_c2 * (around - 4.0 * w)) * u_damp;
+        w = (mix(w, 0.25 * around, u_smooth) + wv) * u_damp;
+        w += raised * u_wave;
+        w += u_slosh * step(u_level, c.x) * step(m, u_level);
+
+        o = vec4(m, w, wv, 1.0);
+    }`;
+
+    /* What the parting does to the current, in one small pass.
+
+       Jets: shove the water off both sides of the hand — only around the
+       segment drawn this frame, never along the whole gap. An outward push
+       from a long line is pure divergence and the pressure solve would cancel
+       it (see SPLASH); two short opposed jets are not, and what survives is
+       water leaving sideways and being drawn in along the channel behind.
+
+       Inflow: accelerate the water up the mask's slope, i.e. into the gap.
+       Along a straight stretch the solve cancels most of this too, but the
+       gap is a taper with ends, and there it leaves a real current that
+       carries paint — and the mask itself — back toward the centre line. */
+    const PART_FLOW = HEAD + `
+    uniform sampler2D u_target, u_mask;
+    uniform float u_aspect, u_radius, u_strength, u_inflow, u_inflowMax;
+    uniform vec2  u_point, u_prev, u_normal, u_reach;
+    void main() {
+        vec2 v = texture(u_target, vUv).xy;
+
+        // Slope in units of the cone's own (about 1 on a fresh bank), capped
+        // so a shore sharpened by the current cannot kick harder than that.
+        vec2 g = vec2(texture(u_mask, vUv + vec2(u_reach.x, 0.0)).x
+                    - texture(u_mask, vUv - vec2(u_reach.x, 0.0)).x,
+                      texture(u_mask, vUv + vec2(0.0, u_reach.y)).x
+                    - texture(u_mask, vUv - vec2(0.0, u_reach.y)).x)
+               * (u_radius / (2.0 * u_reach.y));
+        float steep = length(g);
+        vec2  into  = g / max(steep, 1e-4);
+        float want  = min(steep, 1.0);
+        // Tops the inward speed up toward a ceiling rather than adding to it
+        // without limit; water already heading in is left alone.
+        v += into * min(u_inflow * want, max(u_inflowMax * want - dot(v, into), 0.0));
+
+        if (u_strength > 0.0) {
+            vec2 p = vUv;      p.x *= u_aspect;
+            vec2 a = u_prev;   a.x *= u_aspect;
+            vec2 b = u_point;  b.x *= u_aspect;
+            vec2 pa = p - a, ba = b - a;
+            float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
+            vec2  q = pa - ba * h;
+
+            // Zero on the centre line, strongest on the banks, gone a little
+            // further out: the lobes sit where the water is, not on the floor.
+            float r = u_radius * 0.7;
+            float s = dot(q, u_normal) / r;
+            float lobe = s * exp(0.5 - 0.5 * s * s);
+            float along = exp(-dot(q, q) / (6.0 * r * r));
+            v += u_normal * (lobe * along * u_strength);
+        }
+        o = vec4(v, 0.0, 1.0);
     }`;
 
     /* Semi-Lagrangian transport: walk backwards along the velocity field. */
@@ -450,9 +626,10 @@ window.initFluidBackdrop = function (canvas, onReady) {
        advected dye texture instead of a procedural function, so stirring
        genuinely mixes the pigments rather than displacing a fixed pattern. */
     const DISPLAY = HEAD + COLOR_LIB + `
-    uniform sampler2D u_dye, u_coord;
+    uniform sampler2D u_dye, u_coord, u_part;
     uniform vec2  u_res;
-    uniform float u_time, u_energy;
+    uniform float u_time, u_energy, u_partOn, u_partLevel, u_partRadius, u_partShift;
+    uniform vec2  u_partTexel;
 
     vec3 paint(vec2 uv) { return pigmentToRgb(texture(u_dye, uv).xyz); }
 
@@ -490,7 +667,40 @@ window.initFluidBackdrop = function (canvas, onReady) {
         /* Draw the surface from coordinates the current has carried, so the
            water stretches and swirls where it was stirred. This is transport,
            not a local offset, so no lens forms under the cursor. */
-        vec2 fuv = texture(u_coord, vUv).xy;
+        /* ---- parted water, part 1: what it does to the water ---------------
+           Everything about the parting sits behind u_partOn. It is a uniform,
+           so while no gap exists the page pays a predictable branch and no
+           texture taps, and the water is computed exactly as it always was.
+
+           pm.x is the opening's height, pm.y the swell. Their slopes are
+           taken across a few mask texels: the mask is coarser than the
+           screen, and a tight difference would show its grid in the
+           highlights. */
+        vec3 pm = vec3(0.0);
+        vec2 pg = vec2(0.0), wg = vec2(0.0);
+        if (u_partOn > 0.0) {
+            pm = texture(u_part, vUv).xyz;
+            vec2 pl = texture(u_part, vUv - vec2(u_partTexel.x, 0.0)).xy;
+            vec2 pr = texture(u_part, vUv + vec2(u_partTexel.x, 0.0)).xy;
+            vec2 pb = texture(u_part, vUv - vec2(0.0, u_partTexel.y)).xy;
+            vec2 pt = texture(u_part, vUv + vec2(0.0, u_partTexel.y)).xy;
+            // Mask texels are square on screen, so one scale serves both axes.
+            // In units of the cone's own slope: |pg| is about 1 on a bank.
+            float k = u_partRadius / (2.0 * u_partTexel.y);
+            pg = vec2(pr.x - pl.x, pt.x - pb.x) * k;
+            wg = vec2(pr.y - pl.y, pt.y - pb.y) * k;
+
+            /* The water that used to be in the gap is squeezed against the
+               banks: look the paint and the surface up from nearer the centre
+               line, the more so the closer to the shore. It is tied to the
+               mask, so as the gap sinks shut the same paint is carried back
+               in. Scaled by the height so it fades to nothing at the cone's
+               foot rather than ending in a crease. */
+            vec2 squeeze = pg / max(1.0, length(pg)) * (min(pm.x, u_partLevel) * u_partShift / u_partLevel);
+            uv += squeeze * vec2(u_res.y / u_res.x, 1.0);
+        }
+
+        vec2 fuv = texture(u_coord, uv).xy;
         vec2 sp  = (fuv - 0.5) * (u_res / m) * 1.7;
 
         float e  = 2.0 / m;
@@ -499,6 +709,25 @@ window.initFluidBackdrop = function (canvas, onReady) {
         float hy = glassHeight(sp + vec2(0.0, e), t);
 
         vec3 n = normalize(vec3(-(hx - h) / e * 0.05, -(hy - h) / e * 0.05, 1.0));
+
+        /* The sheet has a shape now, so tilt its normal. The water that left
+           the gap stands beside it as a ridge: rising from undisturbed water
+           to a crest, then rolling over and down to the shore. On top of
+           that comes the travelling swell. The refraction, glint and fresnel
+           below then light the displaced water without any help — which is
+           what makes it read as volume and not as a tint or an outline. */
+        float ridge = 0.0;
+        if (u_partOn > 0.0) {
+            float s = pm.x / u_partLevel;                  // 0 open water .. 1 shore
+            ridge = sin(3.14159 * min(s, 1.0)) * smoothstep(0.0, 0.25, s);
+            // Slope of that profile toward the gap: up, over the crest, down,
+            // and past the shore simply down the cut face.
+            float slope = (s < 1.0 ? cos(3.14159 * s) : -1.0) * smoothstep(0.0, 0.25, s);
+            // Taller where the swell says water has just been pushed.
+            float tall = 0.14 + 0.22 * clamp(pm.y * 4.0, 0.0, 1.0);
+            n = normalize(vec3(n.xy - pg / max(1.0, length(pg)) * slope * tall
+                                    - clamp(wg, -1.5, 1.5) * u_partOn * 0.60, n.z));
+        }
 
         /* Refract the paint, with per-channel dispersion. Each tap has to be
            decoded out of pigment space before its channel is taken. */
@@ -514,14 +743,117 @@ window.initFluidBackdrop = function (canvas, onReady) {
         col += pow(abs(sin(h * 9.0 + t * 1.5)), 12.0)
              * vec3(0.52, 0.60, 0.86) * (0.26 + u_energy * 0.3);
 
-        col *= 1.0 - 0.315 * pow(length(p) * 0.78, 2.0);
-        o = vec4(pow(max(col, 0.0), vec3(0.88)), 1.0);
+        float vig = 1.0 - 0.315 * pow(length(p) * 0.78, 2.0);
+        col = pow(max(col * vig, 0.0), vec3(0.88));
+
+        /* ---- parted water, part 2: the gap itself --------------------------
+           Composited after the water is completely finished (lighting, music
+           energy, vignette, gamma), so none of that can wash the bed out and
+           its colour is the colour written below. */
+        if (u_partOn > 0.0) {
+            /* Piled-up water is thicker paint: a little richer along the
+               ridge and where the swell stands, thinner in its troughs. Kept
+               modest — the shape is carried by the lighting above, and more
+               here turns the closing seam into a patch of fog. */
+            col *= 1.0 + (clamp(pm.y, -0.25, 0.60) * 0.45 + ridge * 0.10) * u_partOn;
+
+            /* Let the surface lap at the shore. Smooth, screen-anchored
+               noise on purpose: the refraction offset and the flow-carried
+               coordinates both have creases in them, and feeding either into
+               a threshold combs the edge into bristles. The current already
+               bends the mask itself; this only keeps the edge breathing —
+               and gently, or it pinches a thin closing tail into beads.
+               Faded out with the mask, so it can shift an existing shore but
+               never conjure one on undisturbed water. */
+            float lap = (noise(p * 9.0 + vec2(t * 2.2, -t * 1.7)) * 0.62
+                       + noise(p * 23.0 - vec2(t * 2.9, t * 2.3)) * 0.38 - 0.5)
+                      * 0.10 * smoothstep(0.0, 0.25, pm.x);
+            float ph = pm.x + lap;
+
+            /* One more tap, a short way toward the light: does a bank of
+               water stand between this bit of the bed and the light? */
+            vec2  toL = normalize(L.xy) * (u_partRadius * 0.34) * vec2(u_res.y / u_res.x, 1.0);
+            float phL = texture(u_part, vUv + toL).x + lap;
+
+            /* Kept close to the surface edge: the strip between the two is
+               the water's cut face, and a wide one fills a narrow slit with
+               darkened water instead of bed. */
+            float foot = u_partLevel + 0.05;       // where the bank meets the bed
+            float aa   = clamp(fwidth(ph), 0.008, 0.05);
+            float wet  = smoothstep(u_partLevel - aa, u_partLevel + aa, ph);   // past the surface edge
+            float bare = smoothstep(foot - aa, foot + aa, ph);                 // actual bed
+
+            // 1 where the bank's cut face is turned to the light, 0 where it
+            // is turned away. pg points into the gap, as that face does.
+            float facing = clamp(0.5 + 0.8 * dot(pg, normalize(L.xy)), 0.0, 1.0);
+
+            /* The bed: midnight indigo. Dark enough that the paint still
+               reads as the bright thing lying on top of it, coloured enough
+               to belong to the scene instead of punching a hole in it. */
+            vec3 bed = vec3(0.098, 0.106, 0.290);                    // #191b4a
+
+            /* The bed takes on the colour of its part of the scene: violet
+               on the left, bluer toward the teal, warmer up in the magenta.
+               This is the paint's resting layout written out as a fixed
+               gradient, NOT a tap of the paint itself. Anything sampled from
+               the moving water (its colour, its bands, its glint) keeps
+               swirling inside the opening, and the eye then reads the gap as
+               a dark film lying on top of the water instead of a hole
+               through it. Nothing on the bed may move with the surface. */
+            vec3 hue = smoothstep(0.62, 0.0, length((vUv - vec2(0.24, 0.30)) * vec2(1.5, 1.0))) * vec3(0.42, 0.06, 0.72)
+                     + smoothstep(0.58, 0.0, length((vUv - vec2(0.78, 0.36)) * vec2(1.5, 1.0))) * vec3(0.00, 0.46, 0.60)
+                     + smoothstep(0.66, 0.0, length((vUv - vec2(0.52, 0.80)) * vec2(1.5, 1.0))) * vec3(0.50, 0.04, 0.24);
+            bed = bed * 0.90 + hue * 0.17;
+
+            // Gentle mottling, anchored to the screen: the bed must stay put
+            // while the water above it moves.
+            float slab = noise(p * 5.0 + 11.0) * 0.65 + noise(p * 14.0) * 0.35;
+            bed *= 0.86 + 0.28 * slab;
+
+            /* Depth: lightest out in the middle of a wide opening, a contact
+               shadow hugging the foot of both banks, and the longer shadow
+               thrown by the bank on the light's side. */
+            float contact = smoothstep(foot, foot + 0.14, ph);
+            float thrown  = smoothstep(foot - 0.06, foot + 0.24, phL);
+            bed *= 0.86 + 0.26 * smoothstep(foot + 0.10, foot + 0.55, ph);
+            bed *= (0.48 + 0.52 * contact) * (0.66 + 0.34 * thrown);
+            // Only part of the vignette: in the dark corners the water falls
+            // to near black, and the bed must not vanish into it.
+            bed *= mix(1.0, vig, 0.55);
+            // Fine grain, so the dark gradient does not band.
+            bed += (hash(gl_FragCoord.xy) - 0.5) * 0.008;
+
+            /* Depth on the water: the cut face of the sheet. Between the
+               surface edge and the bed you look into the water's side —
+               its own colour, deep and unlit, brighter on the bank that
+               faces the light. This strip is what gives the sheet a
+               thickness. */
+            float drop = smoothstep(u_partLevel, foot, ph);          // 0 top .. 1 foot
+            /* Mostly the bed's own colour in shadow, with only a trace of
+               the paint above: a darkened copy of the water here would show
+               its ripples still running under the dark. */
+            vec3  bank = mix(bed * mix(0.55, 1.05, facing), col * mix(0.20, 0.55, facing), 0.22 * (1.0 - drop));
+
+            /* A meniscus along the top edge, catching the light hardest on
+               the bank turned away from it, where the lip curls over. Thin,
+               so that when the gap shuts the two lips meet as a brief seam
+               and are gone a fraction of a second later. */
+            float lip = smoothstep(u_partLevel - 0.07, u_partLevel, ph) * (1.0 - wet);
+            col += vec3(0.70, 0.78, 0.97) * lip * lip * (0.14 + 0.40 * (1.0 - facing));
+
+            col = mix(col, bank, wet);
+            col = mix(col, bed, bare);
+        }
+
+        o = vec4(col, 1.0);
     }`;
 
     /* ================= simulation ================= */
 
     const progs = {
         splat:      program(VERT, SPLAT),
+        part:       program(VERT, PART),
+        partFlow:   program(VERT, PART_FLOW),
         advect:     program(VERT, ADVECT),
         curl:       program(VERT, CURL),
         vorticity:  program(VERT, VORTICITY),
@@ -546,9 +878,22 @@ window.initFluidBackdrop = function (canvas, onReady) {
     const R  = [gl.R16F, gl.RED, gl.HALF_FLOAT];
     const RGBA = [gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT];
 
-    let dye, baseFBO, coord, velocity, divergenceFBO, curlFBO, pressure;
+    let dye, baseFBO, coord, velocity, divergenceFBO, curlFBO, pressure, partMask;
     let introDone = false;
     let dropped = 0;
+
+    /* The parting stroke. x/y is where the pointer is, px/py where the mask
+       was last stamped — kept apart from ptr's own pair because the stir
+       consumes that one on its own schedule. life is the seconds left until
+       the mask is certain to be empty again. */
+    const part = { on: false, x: 0.5, y: 0.5, px: 0.5, py: 0.5, life: 0, held: 0, travel: 0, acc: 0 };
+
+    /* Seconds from a full-height mask to an empty one (the sinking law
+       integrated), plus time for the swell to die away. Blurring and
+       transport can only lower a peak, so once this long has passed since
+       the last stamp nothing is left and the passes stop. */
+    const PART_LIFE = Math.log((CONF.PART_DECAY + CONF.PART_DECAY_K) / CONF.PART_DECAY)
+                    / CONF.PART_DECAY_K + 1.4;
 
     /* Where the drops land.
 
@@ -616,6 +961,12 @@ window.initFluidBackdrop = function (canvas, onReady) {
 
         coord = makeDoubleFBO(dyeW, dyeH, ...RG, lin);
 
+        // Starts cleared, i.e. no gap. A resize therefore drops any gap that
+        // was open, which is why part.life is zeroed alongside.
+        partMask = makeDoubleFBO(px(CONF.PART_RES * (ar > 1 ? ar : 1)),
+                                 px(CONF.PART_RES * (ar > 1 ? 1 : 1 / ar)), ...RGBA, lin);
+        part.life = 0;
+
         // Paint the original layout into the reference target.
         use(progs.base, 1 / dyeW, 1 / dyeH);
         blit(baseFBO);
@@ -635,7 +986,7 @@ window.initFluidBackdrop = function (canvas, onReady) {
     }
 
     function disposeTargets() {
-        [dye, coord, velocity, pressure].forEach(d => {
+        [dye, coord, velocity, pressure, partMask].forEach(d => {
             if (!d) return;
             [d.read, d.write].forEach(f => { gl.deleteTexture(f.tex); gl.deleteFramebuffer(f.fbo); });
         });
@@ -771,6 +1122,136 @@ window.initFluidBackdrop = function (canvas, onReady) {
         velocity.swap();
     }
 
+    /* Upkeep of the parted gap: normally one mask pass and one small velocity
+       pass per frame while a gap exists, and nothing at all once it has
+       closed.
+
+       The mask advances in fixed steps. Its wave equation moves a set
+       distance per step and its gain and decay are per step too, so tying
+       steps to frames made ripples run twice as fast, and a held hole open
+       differently, on a 120 Hz display. A slow display takes several steps
+       in a frame; a fast one skips the frames that owe none. */
+    function partStep(wall) {
+        const stamping = part.on && accepting && introDone;
+        if (!stamping && part.life <= 0) return;
+
+        const h = CONF.PART_STEP;
+        part.acc += wall;
+        let steps = Math.floor(part.acc / h);
+        if (steps < 1) return;
+        // After a stall, drop the backlog rather than replaying all of it.
+        if (steps > 6) { steps = 6; part.acc = 0; }
+        else part.acc -= steps * h;
+        const span = steps * h;
+
+        const ar = canvas.width / canvas.height;
+        const sx = (part.x - part.px) * ar;
+        const sy = part.y - part.py;
+        const len = Math.hypot(sx, sy);
+        const moved = stamping && len > 1e-5;
+
+        let amp = 0;
+        let gain = 0;
+        let tap = 0;
+        if (stamping) {
+            /* Time under the hand is what accumulates, and a hand crossing a
+               long segment spends only a fraction of the time over any one
+               point of it. Crediting all of it to the whole segment beads a
+               fast swipe at every joint, where two segments' round ends
+               overlap. */
+            gain = CONF.PART_GAIN * h / (1 + len / CONF.PART_RADIUS);
+            // The touch-down itself.
+            if (part.held === 0) tap = CONF.PART_TAP;
+            part.held += span;
+            part.travel += len;
+            // Only a hand that is travelling stamps outright; one at rest
+            // opens the water gradually through PART_GAIN.
+            if (moved) {
+                amp = CONF.PART_SWIPE * Math.min(1,
+                    part.held / CONF.PART_RAMP
+                    + part.travel / (CONF.PART_RADIUS * CONF.PART_RAMP_TRAVEL));
+            }
+        }
+
+        let u = use(progs.part, partMask.texelX, partMask.texelY);
+        gl.uniform2f(u.u_velTexel, velocity.texelX, velocity.texelY);
+        gl.uniform1f(u.u_dt, h * CONF.PART_DRIFT);
+        gl.uniform1f(u.u_blur, CONF.PART_BLUR);
+        gl.uniform1f(u.u_decay, CONF.PART_DECAY * h);
+        gl.uniform1f(u.u_decayK, CONF.PART_DECAY_K * h);
+        gl.uniform1f(u.u_level, CONF.PART_LEVEL);
+        gl.uniform1f(u.u_stamp, stamping ? 1 : 0);
+        gl.uniform1f(u.u_aspect, ar);
+        gl.uniform1f(u.u_radius, CONF.PART_RADIUS);
+        gl.uniform2f(u.u_point, part.x, part.y);
+        gl.uniform1f(u.u_wave, CONF.PART_WAVE);
+        gl.uniform1f(u.u_c2, CONF.PART_WAVE_C2);
+        gl.uniform1f(u.u_damp, CONF.PART_WAVE_DAMP);
+        gl.uniform1f(u.u_smooth, CONF.PART_WAVE_SMOOTH);
+        gl.uniform1f(u.u_slosh, CONF.PART_SLOSH);
+        gl.uniform1i(u.u_velocity, velocity.read.attach(1));
+        for (let i = 0; i < steps; i++) {
+            /* The stroke is laid down once, in the first step, already aged
+               along its length by the whole span it covers. Any further
+               steps this frame find the hand where it now is, so they only
+               add its resting gain there. */
+            const first = i === 0;
+            gl.uniform1i(u.u_mask, partMask.read.attach(0));
+            gl.uniform1f(u.u_amp, first ? amp : 0);
+            gl.uniform1f(u.u_age, first ? (CONF.PART_DECAY + CONF.PART_DECAY_K * amp) * span : 0);
+            gl.uniform1f(u.u_gain, gain + (first ? tap : 0));
+            if (first) gl.uniform2f(u.u_prev, part.px, part.py);
+            else gl.uniform2f(u.u_prev, part.x, part.y);
+            blit(partMask.write);
+            partMask.swap();
+        }
+
+        u = use(progs.partFlow, velocity.texelX, velocity.texelY);
+        gl.uniform1i(u.u_target, velocity.read.attach(0));
+        gl.uniform1i(u.u_mask, partMask.read.attach(1));
+        gl.uniform1f(u.u_aspect, ar);
+        gl.uniform1f(u.u_radius, CONF.PART_RADIUS);
+        // The slope is read across three mask texels: the velocity grid is
+        // coarser than the mask, and a narrower reach would alias.
+        gl.uniform2f(u.u_reach, partMask.texelX * 1.5, partMask.texelY * 1.5);
+        /* No inflow while the hand is in the water. It is the hand that
+           holds the gap open; pulling the water in against it only winds up
+           the current around a hole that is not allowed to close, and that
+           current then drags the hole out of shape. */
+        gl.uniform1f(u.u_inflow, stamping ? 0 : CONF.PART_INFLOW * span);
+        gl.uniform1f(u.u_inflowMax, CONF.PART_INFLOW_MAX);
+        /* The shove follows the stroke, under the same per-frame cap as the
+           stir, so a hard flick parts the water no more violently than a
+           firm drag — no shockwave. A hand held still pushes nothing. */
+        gl.uniform1f(u.u_strength, moved
+            ? Math.min(len, CONF.MAX_STROKE) * CONF.SPLAT_FORCE * CONF.PART_PUSH : 0);
+        gl.uniform2f(u.u_point, part.x, part.y);
+        gl.uniform2f(u.u_prev, part.px, part.py);
+        if (moved) gl.uniform2f(u.u_normal, -sy / len, sx / len);
+        else gl.uniform2f(u.u_normal, 0, 0);
+        blit(velocity.write);
+        velocity.swap();
+
+        if (stamping) {
+            part.life = PART_LIFE;
+            part.px = part.x;
+            part.py = part.y;
+            return;
+        }
+
+        part.life -= span;
+        if (part.life <= 0) {
+            /* The opening is exactly zero by now but the swell only ever
+               approaches it. Wipe both sides, or the leftover would flash
+               back into view the next time a gap opens. */
+            gl.bindFramebuffer(gl.FRAMEBUFFER, partMask.read.fbo);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, partMask.write.fbo);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            part.acc = 0;
+        }
+    }
+
     function step(dt) {
         gl.disable(gl.BLEND);
 
@@ -866,6 +1347,15 @@ window.initFluidBackdrop = function (canvas, onReady) {
         gl.uniform2f(u.u_res, canvas.width, canvas.height);
         gl.uniform1f(u.u_time, time);
         gl.uniform1f(u.u_energy, energy);
+        gl.uniform1i(u.u_part, partMask.read.attach(2));
+        // Doubles as a fade for the swell's last half second, so the effect
+        // eases out instead of cutting when the passes stop.
+        gl.uniform1f(u.u_partOn, Math.max(0, Math.min(1, part.life * 2)));
+        gl.uniform1f(u.u_partLevel, CONF.PART_LEVEL);
+        gl.uniform1f(u.u_partRadius, CONF.PART_RADIUS);
+        gl.uniform1f(u.u_partShift, CONF.PART_SHIFT);
+        // Slopes are taken a texel and a half out: smoother than the grid.
+        gl.uniform2f(u.u_partTexel, partMask.texelX * 1.5, partMask.texelY * 1.5);
         blit(null);
     }
 
@@ -988,6 +1478,10 @@ window.initFluidBackdrop = function (canvas, onReady) {
 
     (function frame(now) {
         const dt = Math.min((now - last) / 1000, 0.0166);
+        /* The refill runs on real time rather than the solver's clamped step,
+           or it would take twice as long on a display running at 30 Hz. Still
+           capped, so returning to a backgrounded tab does not snap a gap shut. */
+        const wall = Math.min(Math.max((now - last) / 1000, 0), 0.1);
         last = now;
 
         const t = now * 0.001;
@@ -1006,6 +1500,10 @@ window.initFluidBackdrop = function (canvas, onReady) {
             ptr.px = ptr.x;
             ptr.py = ptr.y;
         }
+
+        // After the stir, before the solve: the sideways shove goes through
+        // the same projection and transport as every other force this frame.
+        partStep(wall);
 
         step(dt);
 
@@ -1070,6 +1568,11 @@ window.initFluidBackdrop = function (canvas, onReady) {
             const x = cx / window.innerWidth;
             const y = 1 - cy / window.innerHeight;   // GL space is bottom-up
 
+            // Tracked whether or not the water is accepting input, so a gap
+            // never starts from a stale position.
+            part.x = x;
+            part.y = y;
+
             /* While a panel is open, follow the cursor but do not stir — and
                crucially drag the stroke origin along with it. Returning early
                here left that origin frozen where the pointer last stirred, so
@@ -1104,7 +1607,36 @@ window.initFluidBackdrop = function (canvas, onReady) {
         /* while a panel is open the pointer belongs to the content */
         setAccepting(v) {
             if (!v) ptr.moved = false;
+            // A panel opening ends the stroke; whatever is open keeps
+            // refilling on its own because the upkeep pass does not stop.
+            if (!v) part.on = false;
             accepting = v;
+        },
+
+        /* Left button held on the bare backdrop: part the water along the
+           pointer's path. clientX/clientY say where the press landed, so the
+           stroke starts there even if the pointer never moved before it: a
+           plain click dents the surface at that spot, a held press opens a
+           hole there. Returns whether
+           parting actually began — it is refused during the intro and while
+           a panel is open — so the caller knows whether it owns the press. */
+        setParting(on, cx, cy) {
+            if (!on) { part.on = false; return false; }
+            if (!accepting || !introDone) return false;
+            if (cx !== undefined) {
+                part.x = cx / window.innerWidth;
+                part.y = 1 - cy / window.innerHeight;
+            }
+            // Start the stroke here, not wherever the last one ended.
+            part.px = part.x;
+            part.py = part.y;
+            part.held = 0;
+            part.travel = 0;
+            // Half a step in hand, so frame-time jitter around one step does
+            // not alternate between none and two.
+            if (part.life <= 0) part.acc = CONF.PART_STEP * 0.5;
+            part.on = true;
+            return true;
         },
 
         /* One small, randomly coloured drop at a random spot. It mixes into

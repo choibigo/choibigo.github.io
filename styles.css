@@ -38,6 +38,10 @@ ul, ol { list-style: none; }
 button { font: inherit; color: inherit; background: none; border: 0; cursor: none; }
 ::selection { background: var(--ink); color: var(--bg); }
 
+/* While the left button is parting the water, a drag across the nav must not
+   leave its text selected. */
+body.parting, body.parting * { -webkit-user-select: none; user-select: none; }
+
 /* Hide every native scrollbar; panels scroll silently. */
 * { scrollbar-width: none; -ms-overflow-style: none; }
 *::-webkit-scrollbar { width: 0; height: 0; display: none; }
