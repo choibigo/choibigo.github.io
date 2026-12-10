@@ -64,7 +64,7 @@ window.initFluidBackdrop = function (canvas, onReady) {
            thing at 30, 60 and 144 Hz. */
         PART_RES: 256,            // mask resolution on the short side
         PART_STEP: 1 / 60,        // seconds per mask step
-        PART_RADIUS: 0.074,       // cone half-width, in viewport heights
+        PART_RADIUS: 0.052,       // cone half-width, in viewport heights
         PART_LEVEL: 0.30,         // height above which the surface is cut open
         PART_SWIPE: 0.56,         // height a moving hand stamps outright
         PART_GAIN: 1.5,           // height per second added under a resting hand
