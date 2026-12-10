@@ -398,7 +398,7 @@ body:not([data-view="index"]) .close-btn {
     position: fixed;
     top: 0; left: 0;
     z-index: 9000;               /* above .stage(4)/.grain(3)/.vignette(2) */
-    width: clamp(300px, 30vw, 620px);
+    width: clamp(390px, 39vw, 806px);
     border-radius: 4px;
     object-fit: cover;
     opacity: 0;
@@ -408,7 +408,7 @@ body:not([data-view="index"]) .close-btn {
     box-shadow: 0 30px 70px rgba(0, 0, 0, 0.6);
 }
 /* Entries with data-img-size="small" show the preview at 3/4 width. */
-#hover-img.small { width: clamp(225px, 22.5vw, 465px); }
+#hover-img.small { width: clamp(293px, 29.25vw, 605px); }
 #hover-img.show {
     opacity: 0.9;
     transform: translate(40px, -50%) scale(1);
