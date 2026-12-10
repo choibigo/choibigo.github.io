@@ -104,8 +104,25 @@ window.initFluidBackdrop = function (canvas, onReady) {
         PART_WAVE_SMOOTH: 0.06,   // per-step smoothing of the swell: removes
                                   // the grid-scale chatter that showed up as
                                   // dashed streaks in the ripples
-        PART_SLOSH: 0.012         // bump raised where the closing shore passes;
+        PART_SLOSH: 0.012,        // bump raised where the closing shore passes;
                                   // two of them meeting is the seam
+
+        /* ---- music ----
+           While the track plays, script.js reduces its spectrum to a few
+           numbers and hands them over (setMusic / beat). None of this is
+           understanding of the music: it is loudness, where the weight of
+           the spectrum sits, and when the kick lands. With the music off
+           every one of these inputs is exactly zero and the water is
+           computed as it always was. */
+        MUSIC_FLOW: 1.2,          // extra drift speed at full bass, as a multiple
+                                  // of the water's own pace
+        MUSIC_HUE: 0.42,          // radians the palette leans at tone = +-1
+                                  // (about 24 degrees: a lean, not a recolour)
+        MUSIC_SAT: 0.22,          // extra saturation at full mood
+        MUSIC_GLOW: 0.07,         // extra brightness at full mood
+        MUSIC_RIPPLE: 0.50,       // swell a full-strength beat raises
+        MUSIC_RIPPLE_R: 0.050,    // radius of that bump, in viewport heights
+        MUSIC_RIPPLE_LIFE: 2.2    // seconds a beat's ring needs to die away
     };
 
     /* ---------- program helper ---------- */
@@ -306,7 +323,8 @@ window.initFluidBackdrop = function (canvas, onReady) {
     uniform vec2  u_velTexel, u_point, u_prev;
     uniform float u_dt, u_blur, u_decay, u_decayK, u_level;
     uniform float u_stamp, u_amp, u_age, u_gain, u_aspect, u_radius;
-    uniform float u_wave, u_c2, u_damp, u_smooth, u_slosh;
+    uniform float u_wave, u_c2, u_damp, u_smooth, u_slosh, u_pulseR;
+    uniform vec3  u_pulse;          // x, y, strength: a beat landing on the water
     void main() {
         vec3 c = texture(u_mask, vUv).xyz;
         vec2 L = texture(u_mask, vL).xy;
@@ -356,6 +374,16 @@ window.initFluidBackdrop = function (canvas, onReady) {
         w = (mix(w, 0.25 * around, u_smooth) + wv) * u_damp;
         w += raised * u_wave;
         w += u_slosh * step(u_level, c.x) * step(m, u_level);
+
+        /* A beat: a bump in the swell and nothing else. The opening is not
+           touched, so no floor shows — the wave step above turns the bump
+           into a ring that spreads and dies, like a drop landing. */
+        if (u_pulse.z > 0.0) {
+            vec2 d = vUv - u_pulse.xy;
+            d.x *= u_aspect;
+            float k = max(1.0 - length(d) / u_pulseR, 0.0);
+            w += u_pulse.z * k * k;
+        }
 
         o = vec4(m, w, wv, 1.0);
     }`;
@@ -629,6 +657,7 @@ window.initFluidBackdrop = function (canvas, onReady) {
     uniform sampler2D u_dye, u_coord, u_part;
     uniform vec2  u_res;
     uniform float u_time, u_energy, u_partOn, u_partLevel, u_partRadius, u_partShift;
+    uniform float u_tone, u_mood, u_hue, u_sat, u_glow;
     uniform vec2  u_partTexel;
 
     vec3 paint(vec2 uv) { return pigmentToRgb(texture(u_dye, uv).xyz); }
@@ -745,6 +774,21 @@ window.initFluidBackdrop = function (canvas, onReady) {
 
         float vig = 1.0 - 0.315 * pow(length(p) * 0.78, 2.0);
         col = pow(max(col * vig, 0.0), vec3(0.88));
+
+        /* ---- music -----------------------------------------------------
+           The palette leans with the track: toward the warm side when the
+           spectrum sits low, toward the cool side when it brightens (a
+           rotation about the grey axis, so light and dark are untouched),
+           and the paint deepens a little as the track builds. Behind a
+           branch on its own inputs, which are exactly zero without music. */
+        if (u_tone != 0.0 || u_mood > 0.0) {
+            float a  = u_tone * u_hue;
+            float ca = cos(a), sa = sin(a);
+            vec3  k  = vec3(0.57735);
+            col = col * ca + cross(k, col) * sa + k * dot(k, col) * (1.0 - ca);
+            float lum = dot(col, vec3(0.299, 0.587, 0.114));
+            col = max(mix(vec3(lum), col, 1.0 + u_sat * u_mood) * (1.0 + u_glow * u_mood), 0.0);
+        }
 
         /* ---- parted water, part 2: the gap itself --------------------------
            Composited after the water is completely finished (lighting, music
@@ -886,6 +930,11 @@ window.initFluidBackdrop = function (canvas, onReady) {
        was last stamped — kept apart from ptr's own pair because the stir
        consumes that one on its own schedule. life is the seconds left until
        the mask is certain to be empty again. */
+    /* What the music is doing, as script.js last reported it; and the next
+       beat waiting to land. flow is extra time the drift has been run on by. */
+    const music = { low: 0, tone: 0, mood: 0, flow: 0 };
+    const pulse = { x: 0.5, y: 0.5, amp: 0 };
+
     const part = { on: false, x: 0.5, y: 0.5, px: 0.5, py: 0.5, life: 0, held: 0, travel: 0, acc: 0 };
 
     /* Seconds from a full-height mask to an empty one (the sinking law
@@ -1189,6 +1238,7 @@ window.initFluidBackdrop = function (canvas, onReady) {
         gl.uniform1f(u.u_damp, CONF.PART_WAVE_DAMP);
         gl.uniform1f(u.u_smooth, CONF.PART_WAVE_SMOOTH);
         gl.uniform1f(u.u_slosh, CONF.PART_SLOSH);
+        gl.uniform1f(u.u_pulseR, CONF.MUSIC_RIPPLE_R);
         gl.uniform1i(u.u_velocity, velocity.read.attach(1));
         for (let i = 0; i < steps; i++) {
             /* The stroke is laid down once, in the first step, already aged
@@ -1200,11 +1250,13 @@ window.initFluidBackdrop = function (canvas, onReady) {
             gl.uniform1f(u.u_amp, first ? amp : 0);
             gl.uniform1f(u.u_age, first ? (CONF.PART_DECAY + CONF.PART_DECAY_K * amp) * span : 0);
             gl.uniform1f(u.u_gain, gain + (first ? tap : 0));
+            gl.uniform3f(u.u_pulse, pulse.x, pulse.y, first ? pulse.amp : 0);
             if (first) gl.uniform2f(u.u_prev, part.px, part.py);
             else gl.uniform2f(u.u_prev, part.x, part.y);
             blit(partMask.write);
             partMask.swap();
         }
+        pulse.amp = 0;
 
         u = use(progs.partFlow, velocity.texelX, velocity.texelY);
         gl.uniform1i(u.u_target, velocity.read.attach(0));
@@ -1347,6 +1399,11 @@ window.initFluidBackdrop = function (canvas, onReady) {
         gl.uniform2f(u.u_res, canvas.width, canvas.height);
         gl.uniform1f(u.u_time, time);
         gl.uniform1f(u.u_energy, energy);
+        gl.uniform1f(u.u_tone, music.tone);
+        gl.uniform1f(u.u_mood, music.mood);
+        gl.uniform1f(u.u_hue, CONF.MUSIC_HUE);
+        gl.uniform1f(u.u_sat, CONF.MUSIC_SAT);
+        gl.uniform1f(u.u_glow, CONF.MUSIC_GLOW);
         gl.uniform1i(u.u_part, partMask.read.attach(2));
         // Doubles as a fade for the swell's last half second, so the effect
         // eases out instead of cutting when the passes stop.
@@ -1484,7 +1541,11 @@ window.initFluidBackdrop = function (canvas, onReady) {
         const wall = Math.min(Math.max((now - last) / 1000, 0), 0.1);
         last = now;
 
-        const t = now * 0.001;
+        /* The bass runs the water's own drift on faster. Added to the clock
+           rather than scaling it, so the drift never jumps when the music
+           starts or stops — it only stops gaining. */
+        music.flow += wall * CONF.MUSIC_FLOW * music.low;
+        const t = now * 0.001 + music.flow;
 
         /* No ambient forcing: the backdrop already drifts on its own inside
            the display shader. Injecting a current here made the whole field
@@ -1563,6 +1624,31 @@ window.initFluidBackdrop = function (canvas, onReady) {
     })(last);
 
     return {
+        /* Called every frame while there is music to report, and once more
+           with zeros when it has faded out.
+           low  0..1   bass level, smoothed: runs the drift faster
+           tone -1..1  spectrum darker / brighter than the track's own
+                       average: leans the palette
+           mood 0..1   loudness over the last several seconds: deepens the
+                       paint */
+        setMusic(low, tone, mood) {
+            music.low  = Math.max(0, Math.min(1, low));
+            music.tone = Math.max(-1, Math.min(1, tone));
+            music.mood = Math.max(0, Math.min(1, mood));
+        },
+
+        /* A kick landing: one ring on the water, somewhere at random. It is
+           a ripple in the swell only — nothing is stirred and no paint is
+           moved, so however long the track runs the picture is not worn
+           away by it. If two arrive within a frame the later one wins. */
+        beat(strength) {
+            if (!introDone) return;
+            pulse.x = 0.08 + Math.random() * 0.84;
+            pulse.y = 0.10 + Math.random() * 0.80;
+            pulse.amp = CONF.MUSIC_RIPPLE * Math.max(0, Math.min(1, strength));
+            if (part.life < CONF.MUSIC_RIPPLE_LIFE) part.life = CONF.MUSIC_RIPPLE_LIFE;
+        },
+
         /* clientX/clientY in CSS pixels */
         setPointer(cx, cy) {
             const x = cx / window.innerWidth;

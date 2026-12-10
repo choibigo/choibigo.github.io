@@ -735,8 +735,25 @@ function initAudio() {
         analyser = audioCtx.createAnalyser();
         analyser.fftSize = 256;
         freqData = new Uint8Array(analyser.frequencyBinCount);
-        audioCtx.createMediaElementSource(bgMusic).connect(analyser);
+        const source = audioCtx.createMediaElementSource(bgMusic);
+        source.connect(analyser);
         analyser.connect(audioCtx.destination);
+
+        /* A second, barely smoothed view of the same signal. The analyser
+           above averages over several frames, which is right for a glow but
+           rounds a kick drum off into a slow swell; catching the moment it
+           lands needs the spectrum nearly raw. It only listens — nothing is
+           routed on from it. */
+        const sharp = audioCtx.createAnalyser();
+        sharp.fftSize = 256;
+        sharp.smoothingTimeConstant = 0.35;
+        const sharpData = new Uint8Array(sharp.frequencyBinCount);
+        source.connect(sharp);
+
+        // What the backdrop is told about the track (see fluid.setMusic).
+        let low = 0, tone = 0, mood = 0;
+        let kickAvg = 0, kickPrev = 0, lastBeat = 0;
+        let loudSlow = 0, centreFast = 0, centreSlow = 0, primed = false;
 
         (function readEnergy() {
             requestAnimationFrame(readEnergy);
@@ -745,10 +762,66 @@ function initAudio() {
                 let bass = 0;
                 for (let i = 0; i < 8; i++) bass += freqData[i];
                 audioEnergy += ((bass / 8 / 255) - audioEnergy) * 0.18;
+
+                sharp.getByteFrequencyData(sharpData);
+
+                // The two lowest bins (up to ~370 Hz): kick and bass.
+                const kick = (sharpData[0] + sharpData[1]) / 510;
+
+                // Loudness, and where the weight of the spectrum sits (0 = all
+                // bass .. 1 = all treble), over everything up to ~17 kHz.
+                let sum = 0, weighted = 0;
+                for (let i = 1; i < 96; i++) {
+                    sum += sharpData[i];
+                    weighted += sharpData[i] * i;
+                }
+                const loud = sum / 95 / 255;
+
+                /* A beat is the bass jumping clear of its own recent average
+                   while still rising. Measured against the average rather
+                   than a fixed level so a quiet passage and a loud one are
+                   both heard; the gap between beats stops one kick from
+                   counting twice. */
+                kickAvg += (kick - kickAvg) * 0.04;
+                const now = performance.now();
+                if (kick > kickAvg * 1.18 + 0.05 && kick > kickPrev && now - lastBeat > 240) {
+                    lastBeat = now;
+                    if (fluid) fluid.beat(0.35 + (kick - kickAvg) * 3);
+                }
+                kickPrev = kick;
+
+                low += (kick - low) * 0.12;
+
+                /* Tone is the spectrum's centre against the track's own
+                   long-run centre, not against a fixed pitch: what matters
+                   is that this passage is brighter or darker than the one
+                   before, whatever the track's overall sound. */
+                if (sum > 0) {
+                    const centre = weighted / sum / 95;
+                    if (!primed) { centreFast = centreSlow = centre; primed = true; }
+                    centreFast += (centre - centreFast) * 0.03;
+                    centreSlow += (centre - centreSlow) * 0.002;
+                }
+                tone += (Math.max(-1, Math.min(1, (centreFast - centreSlow) * 10)) - tone) * 0.05;
+
+                // Loudness over the last several seconds: how far the track
+                // has built. Rises slowly, so it also fades the effect in.
+                loudSlow += (loud - loudSlow) * 0.006;
+                mood = Math.min(1, loudSlow * 2.2);
             } else {
                 audioEnergy *= 0.93;
+                // Let go of the water gradually, then exactly: at zero the
+                // backdrop is back on its untouched path.
+                low *= 0.93;
+                tone *= 0.95;
+                loudSlow *= 0.97;
+                mood = Math.min(1, loudSlow * 2.2);
+                if (low < 0.001) low = 0;
+                if (Math.abs(tone) < 0.001) tone = 0;
+                if (mood < 0.001) { mood = 0; loudSlow = 0; }
             }
             window.__bgEnergy = audioEnergy;   // read by the fluid backdrop
+            if (fluid) fluid.setMusic(low, tone, mood);
         })();
     }
     if (audioCtx.state === 'suspended') audioCtx.resume();
